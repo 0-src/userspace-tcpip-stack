@@ -7,9 +7,9 @@ against this stack, not just internal tests.
 
 ## Status
 
-Early. TAP device creation, a raw Ethernet frame read loop, and ARP replies
-are up (`arping`/`ping`'s ARP resolution against the stack's IP works).
-IPv4, ICMP, and TCP are not implemented yet.
+ARP, IPv4, and ICMP echo are up — `ping` against the stack's IP gets real
+replies. TCP (the actual flagship part: handshake, sequence/ack tracking,
+retransmission, flow control) is not implemented yet.
 
 ## Architecture
 
@@ -46,9 +46,16 @@ Creating and configuring a TAP device needs `CAP_NET_ADMIN`:
 sudo target/debug/tcpip-stack
 ```
 
-This creates `tap0`, assigns it `10.0.0.1/24`, brings it up, and prints
-every Ethernet frame it receives. Generate traffic from another terminal
-(e.g. `ping 10.0.0.1`, `arping 10.0.0.1`) to see ARP requests arrive.
+This creates `tap0`, assigns it `10.0.0.1/24`, brings it up, and answers ARP
+and ICMP echo (ping) for that address. From another terminal:
+
+```sh
+ping -c 3 10.0.0.1
+sudo arping -I tap0 -c 3 10.0.0.1
+```
+
+Both should get real replies from the stack, not the kernel — non-ICMP/ARP
+traffic (e.g. TCP, until that lands) is still just logged as a raw frame.
 
 ## Study targets
 

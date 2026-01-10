@@ -1,5 +1,7 @@
 mod arp;
 mod eth;
+mod icmp;
+mod ipv4;
 mod tap;
 
 use std::{
@@ -10,6 +12,7 @@ use std::{
 const TAP_NAME: &str = "tap0";
 const TAP_CIDR: &str = "10.0.0.1/24";
 const TAP_IP: [u8; 4] = [10, 0, 0, 1];
+const DEFAULT_TTL: u8 = 64;
 
 fn main() -> std::io::Result<()> {
     let (mut tap, actual_name) = tap::create(TAP_NAME)?;
@@ -31,17 +34,8 @@ fn main() -> std::io::Result<()> {
         };
 
         match frame.ethertype {
-            eth::ETHERTYPE_ARP => {
-                let Some(request) = arp::ArpPacket::parse(frame.payload) else {
-                    continue;
-                };
-                let Some(reply) = arp::reply_to(&request, our_mac, TAP_IP) else {
-                    continue;
-                };
-                let reply_frame = eth::build_frame(frame.src, our_mac, eth::ETHERTYPE_ARP, &reply.serialize());
-                tap.write_all(&reply_frame)?;
-                println!("ARP: replied to who-has {TAP_IP:?} from {}", eth::format_mac(&frame.src));
-            }
+            eth::ETHERTYPE_ARP => handle_arp(&mut tap, &frame, our_mac)?,
+            eth::ETHERTYPE_IPV4 => handle_ipv4(&mut tap, &frame, our_mac)?,
             other => {
                 println!(
                     "frame: {n} bytes  dst={}  src={}  ethertype=0x{other:04x}",
@@ -51,6 +45,46 @@ fn main() -> std::io::Result<()> {
             }
         }
     }
+}
+
+fn handle_arp(tap: &mut std::fs::File, frame: &eth::EthernetFrame, our_mac: [u8; 6]) -> std::io::Result<()> {
+    let Some(request) = arp::ArpPacket::parse(frame.payload) else {
+        return Ok(());
+    };
+    let Some(reply) = arp::reply_to(&request, our_mac, TAP_IP) else {
+        return Ok(());
+    };
+    let reply_frame = eth::build_frame(frame.src, our_mac, eth::ETHERTYPE_ARP, &reply.serialize());
+    tap.write_all(&reply_frame)?;
+    println!("ARP: replied to who-has {TAP_IP:?} from {}", eth::format_mac(&frame.src));
+    Ok(())
+}
+
+fn handle_ipv4(tap: &mut std::fs::File, frame: &eth::EthernetFrame, our_mac: [u8; 6]) -> std::io::Result<()> {
+    let Some(packet) = ipv4::Ipv4Packet::parse(frame.payload) else {
+        return Ok(());
+    };
+    if packet.dst != TAP_IP {
+        return Ok(());
+    }
+    if packet.protocol != ipv4::PROTO_ICMP {
+        return Ok(());
+    }
+    let Some(request) = icmp::IcmpEcho::parse(packet.payload) else {
+        return Ok(());
+    };
+    let Some(icmp_reply) = icmp::reply_to(&request) else {
+        return Ok(());
+    };
+
+    let ip_header = ipv4::build_header(DEFAULT_TTL, ipv4::PROTO_ICMP, TAP_IP, packet.src, icmp_reply.len());
+    let mut ip_packet = ip_header.to_vec();
+    ip_packet.extend_from_slice(&icmp_reply);
+
+    let reply_frame = eth::build_frame(frame.src, our_mac, eth::ETHERTYPE_IPV4, &ip_packet);
+    tap.write_all(&reply_frame)?;
+    println!("ICMP: echo reply to {:?} (seq={})", packet.src, request.sequence);
+    Ok(())
 }
 
 fn configure_interface(name: &str, cidr: &str) -> std::io::Result<()> {
