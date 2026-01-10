@@ -7,7 +7,8 @@ against this stack, not just internal tests.
 
 ## Status
 
-Early. TAP device creation and a raw Ethernet frame read loop are up; ARP,
+Early. TAP device creation, a raw Ethernet frame read loop, and ARP replies
+are up (`arping`/`ping`'s ARP resolution against the stack's IP works).
 IPv4, ICMP, and TCP are not implemented yet.
 
 ## Architecture

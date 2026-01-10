@@ -33,3 +33,29 @@ impl<'a> EthernetFrame<'a> {
 pub fn format_mac(mac: &[u8; MAC_LEN]) -> String {
     mac.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
 }
+
+pub fn build_frame(dst: [u8; MAC_LEN], src: [u8; MAC_LEN], ethertype: u16, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(HEADER_LEN + payload.len());
+    frame.extend_from_slice(&dst);
+    frame.extend_from_slice(&src);
+    frame.extend_from_slice(&ethertype.to_be_bytes());
+    frame.extend_from_slice(payload);
+    frame
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_then_parse_round_trips() {
+        let dst = [1, 2, 3, 4, 5, 6];
+        let src = [0xa, 0xb, 0xc, 0xd, 0xe, 0xf];
+        let frame = build_frame(dst, src, ETHERTYPE_ARP, &[9, 9, 9]);
+        let parsed = EthernetFrame::parse(&frame).expect("should parse what we just built");
+        assert_eq!(parsed.dst, dst);
+        assert_eq!(parsed.src, src);
+        assert_eq!(parsed.ethertype, ETHERTYPE_ARP);
+        assert_eq!(parsed.payload, &[9, 9, 9]);
+    }
+}
