@@ -6,9 +6,13 @@ mod tap;
 mod tcp;
 
 use std::{
+    collections::HashMap,
     io::{Read, Write},
     process::Command,
+    time::{SystemTime, UNIX_EPOCH},
 };
+
+use tcp::{ConnKey, Connection, connection::OutgoingSegment};
 
 const TAP_NAME: &str = "tap0";
 // The host end of the link keeps its own address, purely so the kernel has
@@ -19,6 +23,32 @@ const TAP_NAME: &str = "tap0";
 const HOST_CIDR: &str = "10.0.0.1/24";
 const STACK_IP: [u8; 4] = [10, 0, 0, 2];
 const DEFAULT_TTL: u8 = 64;
+const HTTP_PORT: u16 = 80;
+
+struct Stack {
+    connections: HashMap<ConnKey, Connection>,
+    next_isn: u32,
+}
+
+impl Stack {
+    fn new() -> Self {
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        Self {
+            connections: HashMap::new(),
+            next_isn: seed,
+        }
+    }
+
+    fn fresh_isn(&mut self) -> u32 {
+        // Real TCP's ISN is roughly a free-running clock; an incrementing
+        // counter is enough here to keep concurrent connections distinct.
+        self.next_isn = self.next_isn.wrapping_add(250_000);
+        self.next_isn
+    }
+}
 
 fn main() -> std::io::Result<()> {
     let (mut tap, actual_name) = tap::create(TAP_NAME)?;
@@ -32,6 +62,7 @@ fn main() -> std::io::Result<()> {
     );
     println!("Reading frames... (Ctrl-C to stop)");
 
+    let mut stack = Stack::new();
     let mut buf = [0u8; 1514]; // standard Ethernet MTU (1500) + 14-byte header
     loop {
         let n = tap.read(&mut buf)?;
@@ -41,7 +72,7 @@ fn main() -> std::io::Result<()> {
 
         match frame.ethertype {
             eth::ETHERTYPE_ARP => handle_arp(&mut tap, &frame, our_mac)?,
-            eth::ETHERTYPE_IPV4 => handle_ipv4(&mut tap, &frame, our_mac)?,
+            eth::ETHERTYPE_IPV4 => handle_ipv4(&mut tap, &frame, our_mac, &mut stack)?,
             other => {
                 println!(
                     "frame: {n} bytes  dst={}  src={}  ethertype=0x{other:04x}",
@@ -66,16 +97,27 @@ fn handle_arp(tap: &mut std::fs::File, frame: &eth::EthernetFrame, our_mac: [u8;
     Ok(())
 }
 
-fn handle_ipv4(tap: &mut std::fs::File, frame: &eth::EthernetFrame, our_mac: [u8; 6]) -> std::io::Result<()> {
+fn handle_ipv4(tap: &mut std::fs::File, frame: &eth::EthernetFrame, our_mac: [u8; 6], stack: &mut Stack) -> std::io::Result<()> {
     let Some(packet) = ipv4::Ipv4Packet::parse(frame.payload) else {
         return Ok(());
     };
     if packet.dst != STACK_IP {
         return Ok(());
     }
-    if packet.protocol != ipv4::PROTO_ICMP {
-        return Ok(());
+
+    match packet.protocol {
+        ipv4::PROTO_ICMP => handle_icmp(tap, frame, our_mac, &packet),
+        ipv4::PROTO_TCP => handle_tcp(tap, frame, our_mac, &packet, stack),
+        _ => Ok(()),
     }
+}
+
+fn handle_icmp(
+    tap: &mut std::fs::File,
+    frame: &eth::EthernetFrame,
+    our_mac: [u8; 6],
+    packet: &ipv4::Ipv4Packet,
+) -> std::io::Result<()> {
     let Some(request) = icmp::IcmpEcho::parse(packet.payload) else {
         return Ok(());
     };
@@ -91,6 +133,74 @@ fn handle_ipv4(tap: &mut std::fs::File, frame: &eth::EthernetFrame, our_mac: [u8
     tap.write_all(&reply_frame)?;
     println!("ICMP: echo reply to {:?} (seq={})", packet.src, request.sequence);
     Ok(())
+}
+
+fn handle_tcp(
+    tap: &mut std::fs::File,
+    frame: &eth::EthernetFrame,
+    our_mac: [u8; 6],
+    packet: &ipv4::Ipv4Packet,
+    stack: &mut Stack,
+) -> std::io::Result<()> {
+    let Some(seg) = tcp::TcpSegment::parse(packet.payload) else {
+        return Ok(());
+    };
+    let key = ConnKey {
+        peer_ip: packet.src,
+        peer_port: seg.src_port,
+        local_port: seg.dst_port,
+    };
+
+    let mut just_established = false;
+    let reply = if let Some(conn) = stack.connections.get_mut(&key) {
+        let was_established = conn.state == tcp::connection::State::Established;
+        let reply = conn.on_segment(&seg);
+        just_established = !was_established && conn.state == tcp::connection::State::Established;
+        reply
+    } else if seg.has_flag(tcp::segment::FLAG_SYN) && !seg.has_flag(tcp::segment::FLAG_ACK) && seg.dst_port == HTTP_PORT {
+        let isn = stack.fresh_isn();
+        let (conn, syn_ack) = Connection::accept_syn(&seg, isn);
+        println!("TCP: SYN from {:?}:{} — accepting, our isn={isn}", packet.src, seg.src_port);
+        stack.connections.insert(key, conn);
+        Some(syn_ack)
+    } else {
+        None
+    };
+
+    if just_established {
+        println!("TCP: {:?}:{} is now ESTABLISHED", key.peer_ip, key.peer_port);
+    }
+
+    if let Some(reply) = reply {
+        send_tcp_segment(tap, our_mac, frame.src, &key, &reply)?;
+    }
+    Ok(())
+}
+
+fn send_tcp_segment(
+    tap: &mut std::fs::File,
+    our_mac: [u8; 6],
+    peer_mac: [u8; 6],
+    key: &ConnKey,
+    seg: &OutgoingSegment,
+) -> std::io::Result<()> {
+    let tcp_bytes = tcp::segment::build(
+        key.local_port,
+        key.peer_port,
+        seg.seq,
+        seg.ack,
+        seg.flags,
+        seg.window,
+        &seg.payload,
+        STACK_IP,
+        key.peer_ip,
+    );
+    let ip_header = ipv4::build_header(DEFAULT_TTL, ipv4::PROTO_TCP, STACK_IP, key.peer_ip, tcp_bytes.len());
+    let mut ip_packet = ip_header.to_vec();
+    ip_packet.extend_from_slice(&tcp_bytes);
+
+    let frame = eth::build_frame(peer_mac, our_mac, eth::ETHERTYPE_IPV4, &ip_packet);
+    tap.write_all(&frame)
 }
 
 fn configure_interface(name: &str, cidr: &str) -> std::io::Result<()> {

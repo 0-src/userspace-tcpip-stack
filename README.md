@@ -8,8 +8,10 @@ against this stack, not just internal tests.
 ## Status
 
 ARP, IPv4, and ICMP echo are up — `ping` against the stack's IP gets real
-replies. TCP (the actual flagship part: handshake, sequence/ack tracking,
-retransmission, flow control) is not implemented yet.
+replies. TCP's three-way handshake works: a SYN to port 80 gets a real
+SYN-ACK, and the connection reaches ESTABLISHED. Data transfer,
+retransmission, flow control, and teardown are not implemented yet — the
+connection currently just sits there once established.
 
 ## Architecture
 
