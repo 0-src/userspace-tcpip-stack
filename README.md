@@ -7,11 +7,12 @@ against this stack, not just internal tests.
 
 ## Status
 
-ARP, IPv4, and ICMP echo are up — `ping` against the stack's IP gets real
-replies. TCP's three-way handshake works: a SYN to port 80 gets a real
-SYN-ACK, and the connection reaches ESTABLISHED. Data transfer,
-retransmission, flow control, and teardown are not implemented yet — the
-connection currently just sits there once established.
+ARP, IPv4, and ICMP echo are up. TCP's three-way handshake works, and a
+request's data now gets ACKed and answered with a real (canned) HTTP
+response — `curl`/`nc` against the stack on port 80 should get a real
+response body back. Retransmission, real flow-control window enforcement
+for larger transfers, and connection teardown (FIN) are not implemented
+yet — the connection just sits there after the one response.
 
 ## Architecture
 

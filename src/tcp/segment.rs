@@ -5,7 +5,6 @@ pub const FLAG_SYN: u8 = 0x02;
 pub const FLAG_RST: u8 = 0x04;
 pub const FLAG_PSH: u8 = 0x08;
 pub const FLAG_ACK: u8 = 0x10;
-pub const FLAG_URG: u8 = 0x20;
 
 pub struct TcpSegment<'a> {
     pub src_port: u16,
