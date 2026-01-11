@@ -46,12 +46,17 @@ Creating and configuring a TAP device needs `CAP_NET_ADMIN`:
 sudo target/debug/tcpip-stack
 ```
 
-This creates `tap0`, assigns it `10.0.0.1/24`, brings it up, and answers ARP
-and ICMP echo (ping) for that address. From another terminal:
+This creates `tap0` and assigns the **host** end `10.0.0.1/24` — that's
+just so the kernel has a route for the subnet via `tap0`. The **stack**
+itself answers ARP and ICMP echo (ping) as a *different* address,
+`10.0.0.2`, deliberately not one the host owns: pinging an address the host
+already owns gets silently loopback-shortcut by the routing table and never
+reaches the wire at all (a real, easy-to-hit gotcha — don't ping `10.0.0.1`
+expecting the stack to answer). From another terminal:
 
 ```sh
-ping -c 3 10.0.0.1
-sudo arping -I tap0 -c 3 10.0.0.1
+ping -c 3 10.0.0.2
+sudo arping -I tap0 -c 3 10.0.0.2
 ```
 
 Both should get real replies from the stack, not the kernel — non-ICMP/ARP

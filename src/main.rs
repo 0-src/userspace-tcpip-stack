@@ -10,18 +10,23 @@ use std::{
 };
 
 const TAP_NAME: &str = "tap0";
-const TAP_CIDR: &str = "10.0.0.1/24";
-const TAP_IP: [u8; 4] = [10, 0, 0, 1];
+// The host end of the link keeps its own address, purely so the kernel has
+// a route for the subnet via tap0. Our stack answers as a *different*
+// address in that subnet (STACK_IP) — pinging an address the host doesn't
+// own itself is what actually forces traffic onto the wire instead of
+// being loopback-shortcut by the routing table.
+const HOST_CIDR: &str = "10.0.0.1/24";
+const STACK_IP: [u8; 4] = [10, 0, 0, 2];
 const DEFAULT_TTL: u8 = 64;
 
 fn main() -> std::io::Result<()> {
     let (mut tap, actual_name) = tap::create(TAP_NAME)?;
     println!("Created TAP device: {actual_name}");
 
-    configure_interface(&actual_name, TAP_CIDR)?;
+    configure_interface(&actual_name, HOST_CIDR)?;
     let our_mac = read_mac(&actual_name)?;
     println!(
-        "Interface {actual_name} up at {TAP_CIDR}, mac={}",
+        "Interface {actual_name} up at {HOST_CIDR}, stack answers as {STACK_IP:?}, mac={}",
         eth::format_mac(&our_mac)
     );
     println!("Reading frames... (Ctrl-C to stop)");
@@ -51,12 +56,12 @@ fn handle_arp(tap: &mut std::fs::File, frame: &eth::EthernetFrame, our_mac: [u8;
     let Some(request) = arp::ArpPacket::parse(frame.payload) else {
         return Ok(());
     };
-    let Some(reply) = arp::reply_to(&request, our_mac, TAP_IP) else {
+    let Some(reply) = arp::reply_to(&request, our_mac, STACK_IP) else {
         return Ok(());
     };
     let reply_frame = eth::build_frame(frame.src, our_mac, eth::ETHERTYPE_ARP, &reply.serialize());
     tap.write_all(&reply_frame)?;
-    println!("ARP: replied to who-has {TAP_IP:?} from {}", eth::format_mac(&frame.src));
+    println!("ARP: replied to who-has {STACK_IP:?} from {}", eth::format_mac(&frame.src));
     Ok(())
 }
 
@@ -64,7 +69,7 @@ fn handle_ipv4(tap: &mut std::fs::File, frame: &eth::EthernetFrame, our_mac: [u8
     let Some(packet) = ipv4::Ipv4Packet::parse(frame.payload) else {
         return Ok(());
     };
-    if packet.dst != TAP_IP {
+    if packet.dst != STACK_IP {
         return Ok(());
     }
     if packet.protocol != ipv4::PROTO_ICMP {
@@ -77,7 +82,7 @@ fn handle_ipv4(tap: &mut std::fs::File, frame: &eth::EthernetFrame, our_mac: [u8
         return Ok(());
     };
 
-    let ip_header = ipv4::build_header(DEFAULT_TTL, ipv4::PROTO_ICMP, TAP_IP, packet.src, icmp_reply.len());
+    let ip_header = ipv4::build_header(DEFAULT_TTL, ipv4::PROTO_ICMP, STACK_IP, packet.src, icmp_reply.len());
     let mut ip_packet = ip_header.to_vec();
     ip_packet.extend_from_slice(&icmp_reply);
 
