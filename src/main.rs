@@ -3,6 +3,7 @@ mod eth;
 mod icmp;
 mod ipv4;
 mod tap;
+mod tcp;
 
 use std::{
     io::{Read, Write},

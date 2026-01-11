@@ -1,5 +1,6 @@
 pub const MIN_HEADER_LEN: usize = 20;
 pub const PROTO_ICMP: u8 = 1;
+pub const PROTO_TCP: u8 = 6;
 
 pub struct Ipv4Packet<'a> {
     pub protocol: u8,
