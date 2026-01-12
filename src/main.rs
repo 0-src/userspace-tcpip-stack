@@ -8,8 +8,9 @@ mod tcp;
 use std::{
     collections::HashMap,
     io::{Read, Write},
+    os::fd::AsRawFd,
     process::Command,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use tcp::{ConnKey, Connection, connection::OutgoingSegment};
@@ -24,9 +25,20 @@ const HOST_CIDR: &str = "10.0.0.1/24";
 const STACK_IP: [u8; 4] = [10, 0, 0, 2];
 const DEFAULT_TTL: u8 = 64;
 const HTTP_PORT: u16 = 80;
+// How often we wake up (even with no incoming traffic) to check
+// retransmit timers. Short enough to keep retransmission responsive
+// without busy-looping.
+const POLL_TIMEOUT_MS: i32 = 200;
+
+/// A connection plus the L2 address to reach it — kept out of
+/// `tcp::connection::Connection` itself, which stays Ethernet-agnostic.
+struct ConnEntry {
+    conn: Connection,
+    peer_mac: [u8; 6],
+}
 
 struct Stack {
-    connections: HashMap<ConnKey, Connection>,
+    connections: HashMap<ConnKey, ConnEntry>,
     next_isn: u32,
 }
 
@@ -64,24 +76,39 @@ fn main() -> std::io::Result<()> {
 
     let mut stack = Stack::new();
     let mut buf = [0u8; 1514]; // standard Ethernet MTU (1500) + 14-byte header
+    let tap_fd = tap.as_raw_fd();
     loop {
-        let n = tap.read(&mut buf)?;
-        let Some(frame) = eth::EthernetFrame::parse(&buf[..n]) else {
-            continue;
-        };
-
-        match frame.ethertype {
-            eth::ETHERTYPE_ARP => handle_arp(&mut tap, &frame, our_mac)?,
-            eth::ETHERTYPE_IPV4 => handle_ipv4(&mut tap, &frame, our_mac, &mut stack)?,
-            other => {
-                println!(
-                    "frame: {n} bytes  dst={}  src={}  ethertype=0x{other:04x}",
-                    eth::format_mac(&frame.dst),
-                    eth::format_mac(&frame.src),
-                );
+        if wait_readable(tap_fd)? {
+            let n = tap.read(&mut buf)?;
+            if let Some(frame) = eth::EthernetFrame::parse(&buf[..n]) {
+                match frame.ethertype {
+                    eth::ETHERTYPE_ARP => handle_arp(&mut tap, &frame, our_mac)?,
+                    eth::ETHERTYPE_IPV4 => handle_ipv4(&mut tap, &frame, our_mac, &mut stack)?,
+                    other => {
+                        println!(
+                            "frame: {n} bytes  dst={}  src={}  ethertype=0x{other:04x}",
+                            eth::format_mac(&frame.dst),
+                            eth::format_mac(&frame.src),
+                        );
+                    }
+                }
             }
         }
+        tick_retransmissions(&mut tap, our_mac, &mut stack)?;
     }
+}
+
+fn wait_readable(fd: std::os::fd::RawFd) -> std::io::Result<bool> {
+    let mut fds = [libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    }];
+    let ret = unsafe { libc::poll(fds.as_mut_ptr(), 1, POLL_TIMEOUT_MS) };
+    if ret < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(fds[0].revents & libc::POLLIN != 0)
 }
 
 fn handle_arp(tap: &mut std::fs::File, frame: &eth::EthernetFrame, our_mac: [u8; 6]) -> std::io::Result<()> {
@@ -153,17 +180,23 @@ fn handle_tcp(
 
     let mut just_established = false;
     let mut now_closed = false;
-    let reply = if let Some(conn) = stack.connections.get_mut(&key) {
-        let was_established = conn.state == tcp::connection::State::Established;
-        let reply = conn.on_segment(&seg, &http_response());
-        just_established = !was_established && conn.state == tcp::connection::State::Established;
-        now_closed = conn.state == tcp::connection::State::Closed;
+    let reply = if let Some(entry) = stack.connections.get_mut(&key) {
+        let was_established = entry.conn.state == tcp::connection::State::Established;
+        let reply = entry.conn.on_segment(&seg, &http_response(), Instant::now());
+        just_established = !was_established && entry.conn.state == tcp::connection::State::Established;
+        now_closed = entry.conn.state == tcp::connection::State::Closed;
         reply
     } else if seg.has_flag(tcp::segment::FLAG_SYN) && !seg.has_flag(tcp::segment::FLAG_ACK) && seg.dst_port == HTTP_PORT {
         let isn = stack.fresh_isn();
-        let (conn, syn_ack) = Connection::accept_syn(&seg, isn);
+        let (conn, syn_ack) = Connection::accept_syn(&seg, isn, Instant::now());
         println!("TCP: SYN from {:?}:{} — accepting, our isn={isn}", packet.src, seg.src_port);
-        stack.connections.insert(key, conn);
+        stack.connections.insert(
+            key,
+            ConnEntry {
+                conn,
+                peer_mac: frame.src,
+            },
+        );
         Some(syn_ack)
     } else {
         None
@@ -180,6 +213,30 @@ fn handle_tcp(
     if now_closed {
         stack.connections.remove(&key);
         println!("TCP: {:?}:{} closed", key.peer_ip, key.peer_port);
+    }
+    Ok(())
+}
+
+fn tick_retransmissions(tap: &mut std::fs::File, our_mac: [u8; 6], stack: &mut Stack) -> std::io::Result<()> {
+    let now = Instant::now();
+    let mut to_send = Vec::new();
+    let mut to_drop = Vec::new();
+
+    for (key, entry) in stack.connections.iter_mut() {
+        match entry.conn.tick(now) {
+            tcp::connection::Tick::Idle => {}
+            tcp::connection::Tick::Resend(seg) => to_send.push((*key, entry.peer_mac, seg)),
+            tcp::connection::Tick::GiveUp => to_drop.push(*key),
+        }
+    }
+
+    for (key, peer_mac, seg) in to_send {
+        println!("TCP: retransmitting to {:?}:{}", key.peer_ip, key.peer_port);
+        send_tcp_segment(tap, our_mac, peer_mac, &key, &seg)?;
+    }
+    for key in to_drop {
+        stack.connections.remove(&key);
+        println!("TCP: {:?}:{} gave up retransmitting, dropping connection", key.peer_ip, key.peer_port);
     }
     Ok(())
 }

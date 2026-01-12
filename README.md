@@ -7,18 +7,20 @@ against this stack, not just internal tests.
 
 ## Status
 
-A full request/response/close TCP lifecycle works end to end: handshake →
-request data ACKed and answered with a real HTTP response (our FIN piggybacks
-on that same segment, since the server always closes right after responding)
-→ teardown to CLOSED, connection removed from the table. `curl` against the
-stack gets a complete, correct response.
+Complete, per the original scope: ARP, IPv4, ICMP echo, and a full TCP
+lifecycle — handshake → request data ACKed and answered with a real HTTP
+response, sized to respect whatever window the peer advertises and resent
+on a timeout if lost → clean teardown. `curl` against the stack gets a
+complete, correct response.
 
-Simplified relative to full RFC 793 (see `tcp/connection.rs`'s module
-comment): CLOSE_WAIT/LAST_ACK collapse into one path since our server always
-closes proactively, and CLOSED is immediate rather than a real 2MSL
-TIME_WAIT delay. Not implemented: retransmission (no timeout/retry for
-unacked segments yet) and real sliding-window enforcement for transfers
-larger than one segment (not exercised yet — the canned response is small).
+Sending is stop-and-wait, not pipelined: at most one unacked segment in
+flight per connection at a time. This still correctly respects the peer's
+advertised window (each chunk is capped to whatever currently fits) and
+retries on loss, just without the throughput of true window pipelining —
+a deliberate simplification for a single-demo-client project, not a
+production stack. See `tcp/connection.rs`'s module comment for this and the
+other RFC 793 simplifications (CLOSE_WAIT/LAST_ACK collapsed into one path;
+CLOSED is immediate rather than a real 2MSL TIME_WAIT delay).
 
 ## Architecture
 
@@ -68,8 +70,18 @@ ping -c 3 10.0.0.2
 sudo arping -I tap0 -c 3 10.0.0.2
 ```
 
-Both should get real replies from the stack, not the kernel — non-ICMP/ARP
-traffic (e.g. TCP, until that lands) is still just logged as a raw frame.
+Both get real replies from the stack, not the kernel. For TCP, the stack
+listens on port 80:
+
+```sh
+nc -zv 10.0.0.2 80       # handshake only, no data
+curl -v http://10.0.0.2/ # full request/response/close
+```
+
+`curl` should print a complete `HTTP/1.1 200 OK` response and exit cleanly
+on its own — no hang, no Ctrl-C needed. The tracer's own log shows each
+phase: `SYN ... accepting`, `... is now ESTABLISHED`, and finally
+`... closed`.
 
 ## Study targets
 
