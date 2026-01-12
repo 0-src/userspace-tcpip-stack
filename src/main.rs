@@ -152,10 +152,12 @@ fn handle_tcp(
     };
 
     let mut just_established = false;
+    let mut now_closed = false;
     let reply = if let Some(conn) = stack.connections.get_mut(&key) {
         let was_established = conn.state == tcp::connection::State::Established;
         let reply = conn.on_segment(&seg, &http_response());
         just_established = !was_established && conn.state == tcp::connection::State::Established;
+        now_closed = conn.state == tcp::connection::State::Closed;
         reply
     } else if seg.has_flag(tcp::segment::FLAG_SYN) && !seg.has_flag(tcp::segment::FLAG_ACK) && seg.dst_port == HTTP_PORT {
         let isn = stack.fresh_isn();
@@ -173,6 +175,11 @@ fn handle_tcp(
 
     if let Some(reply) = reply {
         send_tcp_segment(tap, our_mac, frame.src, &key, &reply)?;
+    }
+
+    if now_closed {
+        stack.connections.remove(&key);
+        println!("TCP: {:?}:{} closed", key.peer_ip, key.peer_port);
     }
     Ok(())
 }

@@ -7,12 +7,18 @@ against this stack, not just internal tests.
 
 ## Status
 
-ARP, IPv4, and ICMP echo are up. TCP's three-way handshake works, and a
-request's data now gets ACKed and answered with a real (canned) HTTP
-response — `curl`/`nc` against the stack on port 80 should get a real
-response body back. Retransmission, real flow-control window enforcement
-for larger transfers, and connection teardown (FIN) are not implemented
-yet — the connection just sits there after the one response.
+A full request/response/close TCP lifecycle works end to end: handshake →
+request data ACKed and answered with a real HTTP response (our FIN piggybacks
+on that same segment, since the server always closes right after responding)
+→ teardown to CLOSED, connection removed from the table. `curl` against the
+stack gets a complete, correct response.
+
+Simplified relative to full RFC 793 (see `tcp/connection.rs`'s module
+comment): CLOSE_WAIT/LAST_ACK collapse into one path since our server always
+closes proactively, and CLOSED is immediate rather than a real 2MSL
+TIME_WAIT delay. Not implemented: retransmission (no timeout/retry for
+unacked segments yet) and real sliding-window enforcement for transfers
+larger than one segment (not exercised yet — the canned response is small).
 
 ## Architecture
 
