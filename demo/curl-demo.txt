@@ -1,0 +1,57 @@
+Packet capture: unmodified `curl` completing a real HTTP request against
+this stack (host 10.0.0.1 -> stack 10.0.0.2), captured via
+`tcpdump -i tap0 -w curl-demo.pcap` and rendered here with
+`tcpdump -r curl-demo.pcap -nn -v '(arp or host 10.0.0.2)'`.
+
+Every checksum tcpdump independently recomputed and checked reads
+"(correct)" — including the stack's own IPv4 and TCP checksums.
+
+------------------------------------------------------------------------
+
+1. ARP: the host resolves the stack's MAC before it can send anything.
+
+23:26:56.663781 ARP, Request who-has 10.0.0.2 tell 10.0.0.1, length 28
+23:26:56.663877 ARP, Reply 10.0.0.2 is-at 1e:82:6e:7f:6b:f0, length 28
+
+2. TCP three-way handshake.
+
+23:26:56.663896 IP 10.0.0.1.51392 > 10.0.0.2.80: Flags [S], cksum 0x7325 (correct),
+    seq 3011575647, win 64240, options [mss 1460,sackOK,...], length 0
+
+23:26:56.663990 IP 10.0.0.2.80 > 10.0.0.1.51392: Flags [S.], cksum 0xa8e0 (correct),
+    seq 386949101, ack 3011575648, win 65535, length 0
+
+23:26:56.664034 IP 10.0.0.1.51392 > 10.0.0.2.80: Flags [.], cksum 0xadf0 (correct),
+    ack 1, win 64240, length 0
+
+3. The actual HTTP request and response — readable, real content.
+
+23:26:56.664164 IP 10.0.0.1.51392 > 10.0.0.2.80: Flags [P.], cksum 0xd8d9 (correct),
+    seq 1:73, ack 1, win 64240, length 72: HTTP, length: 72
+	GET / HTTP/1.1
+	Host: 10.0.0.2
+	User-Agent: curl/8.18.0
+	Accept: */*
+
+23:26:56.664275 IP 10.0.0.2.80 > 10.0.0.1.51392: Flags [FP.], cksum 0x12ec (correct),
+    seq 1:98, ack 73, win 65535, length 97: HTTP, length: 97
+	HTTP/1.1 200 OK
+	Content-Length: 39
+	Connection: close
+
+	Hello from the userspace TCP/IP stack!
+
+   Note the [FP.] flags on the response: our stack piggybacks its FIN on
+   the same segment as the response data, since the server closes
+   proactively right after responding (matching the advertised
+   `Connection: close`) — see tcp/connection.rs's module comment.
+
+4. Clean teardown.
+
+23:26:56.664401 IP 10.0.0.1.51392 > 10.0.0.2.80: Flags [F.], cksum 0xada7 (correct),
+    seq 73, ack 99, win 64142, length 0
+
+23:26:56.664459 IP 10.0.0.2.80 > 10.0.0.1.51392: Flags [.], cksum 0xa836 (correct),
+    ack 74, win 65535, length 0
+
+Total wall-clock time for the entire exchange: well under 1ms.

@@ -83,6 +83,14 @@ on its own — no hang, no Ctrl-C needed. The tracer's own log shows each
 phase: `SYN ... accepting`, `... is now ESTABLISHED`, and finally
 `... closed`.
 
+## Demo
+
+[`demo/curl-demo.txt`](demo/curl-demo.txt) is an annotated packet capture of
+exactly this — real `curl` against the stack, from ARP resolution through
+teardown, every checksum tcpdump independently verified as correct. The raw
+capture is [`demo/curl-demo.pcap`](demo/curl-demo.pcap) (open in Wireshark
+for the full detail).
+
 ## Study targets
 
 smoltcp (Rust) and lwIP (C) as production references; the "Let's code a
